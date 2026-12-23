@@ -25,8 +25,8 @@ class Settings(BaseModel):
 
     worker_id: str = "worker-1"
     poll_interval_seconds: float = Field(default=10.0, gt=0)
-    max_retries: int = Field(default=3, ge=0)
-    backoff_base_seconds: float = Field(default=15.0, gt=0)
+    max_retries: int = Field(default=6, ge=0)
+    backoff_base_seconds: float = Field(default=30.0, gt=0)
     sender_timeout_seconds: float = Field(default=10.0, gt=0)
     lease_seconds: float = Field(default=60.0, gt=0)
     reminder_window_hours: int = Field(default=4, gt=0)
@@ -63,8 +63,8 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         "whatsapp_mock_outbox": Path(os.environ.get("WHATSAPP_MOCK_OUTBOX", "mock_whatsapp_outbox.jsonl")),
         "worker_id": os.environ.get("WORKER_ID", "worker-1"),
         "poll_interval_seconds": float(os.environ.get("POLL_INTERVAL_SECONDS", "10")),
-        "max_retries": int(os.environ.get("MAX_RETRIES", "3")),
-        "backoff_base_seconds": float(os.environ.get("BACKOFF_BASE_SECONDS", "15")),
+        "max_retries": int(os.environ.get("MAX_RETRIES", "6")),
+        "backoff_base_seconds": float(os.environ.get("BACKOFF_BASE_SECONDS", "30")),
         "sender_timeout_seconds": float(os.environ.get("SENDER_TIMEOUT_SECONDS", "10")),
         "lease_seconds": float(os.environ.get("LEASE_SECONDS", "60")),
         "reminder_window_hours": int(os.environ.get("REMINDER_WINDOW_HOURS", "4")),

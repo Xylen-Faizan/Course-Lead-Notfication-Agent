@@ -7,6 +7,7 @@ import psycopg2
 from psycopg2.extensions import connection as PgConnection
 
 from notifier.models import (
+    Channel,
     ClaimedNotification,
     FreshNotificationContext,
     NotificationType,
@@ -44,22 +45,42 @@ def _next_attempt_number(cur, notification_id: str) -> int:
     return int(cur.fetchone()[0])
 
 
-def recover_expired_leases(conn: PgConnection, worker_id: str, now: datetime) -> int:
+def recover_expired_leases(
+    conn: PgConnection,
+    worker_id: str,
+    now: datetime,
+    *,
+    channel: Channel | None = None,
+) -> int:
     """Transition expired 'sending' rows to 'needs_review' (never back to 'pending')."""
     recovered = 0
     with conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT id, lead_id, type, channel
-                FROM public.notifications
-                WHERE status = 'sending'
-                  AND lease_expires_at <= %s
-                ORDER BY lease_expires_at ASC, id ASC
-                FOR UPDATE SKIP LOCKED
-                """,
-                (now,),
-            )
+            if channel is None:
+                cur.execute(
+                    """
+                    SELECT id, lead_id, type, channel
+                    FROM public.notifications
+                    WHERE status = 'sending'
+                      AND lease_expires_at <= %s
+                    ORDER BY lease_expires_at ASC, id ASC
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (now,),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT id, lead_id, type, channel
+                    FROM public.notifications
+                    WHERE status = 'sending'
+                      AND channel = %s
+                      AND lease_expires_at <= %s
+                    ORDER BY lease_expires_at ASC, id ASC
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (channel, now),
+                )
             rows = cur.fetchall()
             for notification_id, lead_id, notification_type, channel in rows:
                 attempt_number = _next_attempt_number(cur, notification_id)
@@ -175,11 +196,17 @@ def sync_reminders(
 ) -> SyncStats:
     """Synchronize reminder rows dynamically from CURRENT course start_at and enrollment.
 
+    Uses a transaction-scoped advisory lock so concurrent per-channel worker loops
+    do not contend or deadlock; if another loop is syncing right now, skip this pass.
     Every time comparison uses the supplied `now` parameter (never SQL now()),
     so injected-clock tests are completely deterministic.
     """
     with conn:
         with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_xact_lock(hashtext('notifier.sync_reminders'))")
+            if not cur.fetchone()[0]:
+                return SyncStats()
+
             # 1) Re-open reminders previously skipped for eligibility/start time
             #    when the lead is now enrolled and the course is back in the future.
             cur.execute(
@@ -304,6 +331,7 @@ def claim_one_notification(
     lease_seconds: float,
     notification_types: Sequence[NotificationType] = ("welcome", "reminder"),
     reminder_window_hours: int = 4,
+    channels: Sequence[Channel] | None = None,
 ) -> ClaimedNotification | None:
     """Claim exactly one eligible row and COMMIT status='sending' with lease_expires_at.
 
@@ -318,6 +346,7 @@ def claim_one_notification(
     is held open while calling external senders.
     """
     lease_expires_at = now + timedelta(seconds=lease_seconds)
+    channel_filter = list(channels) if channels is not None else ["email", "whatsapp"]
     with conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -343,6 +372,7 @@ def claim_one_notification(
                 JOIN public.courses AS c ON c.id = l.course_id
                 WHERE n.status = 'pending'
                   AND n.type = ANY(%s)
+                  AND n.channel = ANY(%s)
                   AND (n.retry_after IS NULL OR n.retry_after <= %s)
                   AND (
                       n.type = 'welcome'
@@ -357,7 +387,7 @@ def claim_one_notification(
                 FOR UPDATE OF n SKIP LOCKED
                 LIMIT 1
                 """,
-                (list(notification_types), now, now, reminder_window_hours, now),
+                (list(notification_types), channel_filter, now, now, reminder_window_hours, now),
             )
             row = cur.fetchone()
             if row is None:
@@ -483,8 +513,8 @@ def record_outcome(
     error: str | None = None,
     skip_reason: str | None = None,
     provider_message_id: str | None = None,
-    max_retries: int = 3,
-    backoff_base_seconds: float = 15.0,
+    max_retries: int = 6,
+    backoff_base_seconds: float = 30.0,
 ) -> tuple[bool, str]:
     """Persist send outcome and append a row to notification_attempts.
 

@@ -56,7 +56,12 @@ def build_senders(settings: Settings) -> dict[Channel, NotificationSender]:
 
 
 class NotificationWorker:
-    """Autonomous polling worker that processes one claimed notification at a time."""
+    """Autonomous polling worker scoped to one or more channels.
+
+    In production (`run_channel_workers`), each channel runs in its own loop
+    with its own database connection and claims only its own channel so a slow
+    or hanging provider cannot delay the other channel.
+    """
 
     def __init__(
         self,
@@ -65,17 +70,25 @@ class NotificationWorker:
         *,
         clock: Clock | None = None,
         notification_types: Sequence[NotificationType] = ("welcome", "reminder"),
+        channels: Sequence[Channel] = ("email", "whatsapp"),
         crash_after_send: bool = False,
     ) -> None:
         self.settings = settings
         self.senders = dict(senders)
         self.clock = clock or SystemClock()
         self.notification_types = tuple(notification_types)
+        self.channels = tuple(channels)
         self.crash_after_send = crash_after_send
 
     def run_tick(self, conn) -> TickStats:
         """Recover expired leases, sync reminders, then claim and send one row at a time."""
-        recovered = recover_expired_leases(conn, self.settings.worker_id, self.clock.now())
+        recover_channel = self.channels[0] if len(self.channels) == 1 else None
+        recovered = recover_expired_leases(
+            conn,
+            self.settings.worker_id,
+            self.clock.now(),
+            channel=recover_channel,
+        )
         if recovered:
             logger.warning("Recovered %d expired 'sending' row(s) to 'needs_review'", recovered)
 
@@ -113,6 +126,7 @@ class NotificationWorker:
                 lease_seconds=self.settings.lease_seconds,
                 notification_types=self.notification_types,
                 reminder_window_hours=self.settings.reminder_window_hours,
+                channels=self.channels,
             )
             if claimed is None:
                 break
@@ -379,12 +393,13 @@ class NotificationWorker:
         conn = connect(self.settings.database_url)
         try:
             logger.info(
-                "Worker '%s' started (poll=%ss, lease=%ss, sender_timeout=%ss, types=%s)",
+                "Worker '%s' started (poll=%ss, lease=%ss, sender_timeout=%ss, types=%s, channels=%s)",
                 self.settings.worker_id,
                 self.settings.poll_interval_seconds,
                 self.settings.lease_seconds,
                 self.settings.sender_timeout_seconds,
                 ",".join(self.notification_types),
+                ",".join(self.channels),
             )
             while not stop.is_set():
                 stats = self.run_tick(conn)
@@ -395,16 +410,54 @@ class NotificationWorker:
                     or stats.enqueued_reminders
                     or stats.skipped_before_claim
                 ):
-                    logger.info("Tick stats: %s", stats)
+                    logger.info("[%s] Tick stats: %s", self.settings.worker_id, stats)
                 stop.wait(timeout=self.settings.poll_interval_seconds)
         finally:
             conn.close()
             logger.info("Worker '%s' stopped", self.settings.worker_id)
 
 
+def run_channel_workers(
+    settings: Settings,
+    senders: Mapping[Channel, NotificationSender],
+    *,
+    channels: Sequence[Channel] = ("email", "whatsapp"),
+    clock: Clock | None = None,
+    notification_types: Sequence[NotificationType] = ("welcome", "reminder"),
+    stop_event: threading.Event | None = None,
+) -> list[threading.Thread]:
+    """Start one independent worker thread (and DB connection) per channel."""
+    stop = stop_event or threading.Event()
+    threads: list[threading.Thread] = []
+    for channel in channels:
+        ch_settings = Settings(**(settings.model_dump() | {"worker_id": f"{settings.worker_id}-{channel}"}))
+        worker = NotificationWorker(
+            settings=ch_settings,
+            senders={channel: senders[channel]},
+            clock=clock,
+            notification_types=notification_types,
+            channels=(channel,),
+        )
+        t = threading.Thread(
+            target=worker.run_forever,
+            args=(stop,),
+            name=f"worker-{channel}",
+            daemon=True,
+        )
+        t.start()
+        threads.append(t)
+    return threads
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the Course Lead Notification Worker.")
     parser.add_argument("--once", action="store_true", help="Run a single poll tick and exit.")
+    parser.add_argument(
+        "--channel",
+        choices=("email", "whatsapp"),
+        default=None,
+        help="Run only one channel loop. Omit to run separate loops per channel concurrently.",
+    )
     parser.add_argument("--worker-id", type=str, default=None)
     parser.add_argument("--poll-interval", type=float, default=None)
     parser.add_argument("--lease-seconds", type=float, default=None)
@@ -444,14 +497,16 @@ def main() -> None:
         settings = Settings(**(settings.model_dump() | overrides))
 
     senders = build_senders(settings)
-    worker = NotificationWorker(
-        settings=settings,
-        senders=senders,
-        notification_types=("welcome", "reminder"),
-        crash_after_send=args.crash_after_send,
-    )
+    selected_channels: tuple[Channel, ...] = (args.channel,) if args.channel else ("email", "whatsapp")
 
     if args.once:
+        worker = NotificationWorker(
+            settings=settings,
+            senders=senders,
+            notification_types=("welcome", "reminder"),
+            channels=selected_channels,
+            crash_after_send=args.crash_after_send,
+        )
         conn = connect(settings.database_url)
         try:
             stats = worker.run_tick(conn)
@@ -463,14 +518,27 @@ def main() -> None:
     stop_event = threading.Event()
 
     def _handle_signal(_signum, _frame) -> None:
-        logger.info("Shutdown signal received; stopping after current step.")
+        logger.info("Shutdown signal received; stopping all channel workers.")
         stop_event.set()
 
     signal.signal(signal.SIGINT, _handle_signal)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, _handle_signal)
 
-    worker.run_forever(stop_event)
+    threads = run_channel_workers(
+        settings=settings,
+        senders=senders,
+        channels=selected_channels,
+        notification_types=("welcome", "reminder"),
+        stop_event=stop_event,
+    )
+    try:
+        while not stop_event.is_set():
+            stop_event.wait(timeout=0.5)
+    finally:
+        stop_event.set()
+        for t in threads:
+            t.join(timeout=settings.sender_timeout_seconds + 5.0)
 
 
 if __name__ == "__main__":
