@@ -18,6 +18,27 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def assert_local_url(url: str, label: str) -> None:
+    """Refuse to run destructive demo resets against any non-local host."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in LOCAL_HOSTS:
+        raise ValueError(
+            f"Refusing to run demo.py: {label} host {host!r} is not local "
+            f"(allowed: {sorted(LOCAL_HOSTS)})."
+        )
+    qs = parse_qs(parsed.query)
+    for override_host in qs.get("host", []):
+        if override_host.lower() not in LOCAL_HOSTS:
+            raise ValueError(
+                f"Refusing to run demo.py: {label} query host {override_host!r} is not local "
+                f"(allowed: {sorted(LOCAL_HOSTS)})."
+            )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = REPO_ROOT / "src"
@@ -149,6 +170,10 @@ def main() -> int:
 
     started = time.monotonic()
     base = load_settings(REPO_ROOT / ".env")
+    assert_local_url(base.database_url, "DATABASE_URL")
+    assert_local_url(base.mailpit_api_url, "MAILPIT_API_URL")
+    assert_local_url(f"smtp://{base.smtp_host}:{base.smtp_port}", "SMTP_HOST")
+
     # Short retry/backoff overrides are strictly local to this demo run.
     demo_settings = Settings(
         **(

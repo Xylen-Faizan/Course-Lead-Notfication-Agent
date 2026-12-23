@@ -25,6 +25,7 @@ class Settings(BaseModel):
 
     worker_id: str = "worker-1"
     poll_interval_seconds: float = Field(default=10.0, gt=0)
+    db_reconnect_delay_seconds: float = Field(default=5.0, gt=0)
     max_retries: int = Field(default=6, ge=0)
     backoff_base_seconds: float = Field(default=30.0, gt=0)
     sender_timeout_seconds: float = Field(default=10.0, gt=0)
@@ -63,6 +64,7 @@ def load_settings(env_file: str | Path | None = None) -> Settings:
         "whatsapp_mock_outbox": Path(os.environ.get("WHATSAPP_MOCK_OUTBOX", "mock_whatsapp_outbox.jsonl")),
         "worker_id": os.environ.get("WORKER_ID", "worker-1"),
         "poll_interval_seconds": float(os.environ.get("POLL_INTERVAL_SECONDS", "10")),
+        "db_reconnect_delay_seconds": float(os.environ.get("DB_RECONNECT_DELAY_SECONDS", "5")),
         "max_retries": int(os.environ.get("MAX_RETRIES", "6")),
         "backoff_base_seconds": float(os.environ.get("BACKOFF_BASE_SECONDS", "30")),
         "sender_timeout_seconds": float(os.environ.get("SENDER_TIMEOUT_SECONDS", "10")),

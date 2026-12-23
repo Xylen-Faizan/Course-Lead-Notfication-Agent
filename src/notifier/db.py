@@ -22,9 +22,10 @@ EXPIRED_LEASE_ERROR = (
 )
 
 
-def connect(database_url: str) -> PgConnection:
+def connect(database_url: str, *, application_name: str | None = None) -> PgConnection:
     """Create a Postgres connection (autocommit=False so explicit short transactions are used)."""
-    conn = psycopg2.connect(database_url)
+    kwargs = {"application_name": application_name} if application_name else {}
+    conn = psycopg2.connect(database_url, **kwargs)
     conn.autocommit = False
     return conn
 

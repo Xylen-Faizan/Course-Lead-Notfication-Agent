@@ -9,6 +9,8 @@ import threading
 from datetime import timedelta
 from typing import Mapping, Sequence
 
+import psycopg2
+
 from notifier.clock import Clock, SystemClock
 from notifier.config import Settings, load_settings
 from notifier.db import (
@@ -33,6 +35,8 @@ from notifier.templates import render_message
 from notifier.validation import validate_recipient
 
 logger = logging.getLogger("notifier.worker")
+
+_DB_CONNECTION_ERRORS = (psycopg2.OperationalError, psycopg2.InterfaceError)
 
 
 def build_senders(settings: Settings) -> dict[Channel, NotificationSender]:
@@ -133,35 +137,111 @@ class NotificationWorker:
 
             claimed_count += 1
 
-            # Second guard: re-read current lead & course fields in a short committed tx
-            # right before sending so eligibility and rendered content reflect latest edits.
-            fresh = refresh_claimed_notification(conn, claimed.lead_id)
-            if fresh is not None:
-                claimed = dataclasses.replace(
-                    claimed,
-                    first_name=fresh.first_name,
-                    last_name=fresh.last_name,
-                    email=fresh.email,
-                    phone_number=fresh.phone_number,
-                    is_enrolled=fresh.is_enrolled,
-                    course_id=fresh.course_id,
-                    course_name=fresh.course_name,
-                    course_description=fresh.course_description,
-                    course_start_at=fresh.course_start_at,
-                    course_timezone=fresh.course_timezone,
+            # Pre-send preparation: unexpected non-DB errors here happened BEFORE any send call,
+            # so record them as failed_permanent and keep processing subsequent rows.
+            try:
+                fresh = refresh_claimed_notification(conn, claimed.lead_id)
+                if fresh is not None:
+                    claimed = dataclasses.replace(
+                        claimed,
+                        first_name=fresh.first_name,
+                        last_name=fresh.last_name,
+                        email=fresh.email,
+                        phone_number=fresh.phone_number,
+                        is_enrolled=fresh.is_enrolled,
+                        course_id=fresh.course_id,
+                        course_name=fresh.course_name,
+                        course_description=fresh.course_description,
+                        course_start_at=fresh.course_start_at,
+                        course_timezone=fresh.course_timezone,
+                    )
+
+                check_now = self.clock.now()
+                if claimed.notification_type == "reminder":
+                    if not claimed.is_enrolled:
+                        fenced, final_status = record_outcome(
+                            conn,
+                            claimed,
+                            self.settings.worker_id,
+                            check_now,
+                            "skipped",
+                            skip_reason="not_enrolled",
+                            error="Reminder skipped at send time because lead is not enrolled.",
+                            max_retries=self.settings.max_retries,
+                            backoff_base_seconds=self.settings.backoff_base_seconds,
+                        )
+                        if fenced:
+                            fenced_count += 1
+                        else:
+                            skipped_count += 1
+                        logger.info(
+                            "notification_id=%s type=reminder channel=%s -> %s (not_enrolled)",
+                            claimed.notification_id,
+                            claimed.channel,
+                            final_status,
+                        )
+                        continue
+
+                    if check_now >= claimed.course_start_at:
+                        fenced, final_status = record_outcome(
+                            conn,
+                            claimed,
+                            self.settings.worker_id,
+                            check_now,
+                            "skipped",
+                            skip_reason="course_already_started",
+                            error="Reminder skipped at send time because course has already started.",
+                            max_retries=self.settings.max_retries,
+                            backoff_base_seconds=self.settings.backoff_base_seconds,
+                        )
+                        if fenced:
+                            fenced_count += 1
+                        else:
+                            skipped_count += 1
+                        logger.info(
+                            "notification_id=%s type=reminder channel=%s -> %s (course_already_started)",
+                            claimed.notification_id,
+                            claimed.channel,
+                            final_status,
+                        )
+                        continue
+
+                    window_start = claimed.course_start_at - timedelta(
+                        hours=self.settings.reminder_window_hours
+                    )
+                    if check_now < window_start:
+                        released = release_postponed_reminder(
+                            conn,
+                            claimed,
+                            self.settings.worker_id,
+                            check_now,
+                        )
+                        if released:
+                            released_postponed += 1
+                        else:
+                            fenced_count += 1
+                        logger.info(
+                            "notification_id=%s type=reminder channel=%s postponed outside window -> released=%s",
+                            claimed.notification_id,
+                            claimed.channel,
+                            released,
+                        )
+                        continue
+
+                recipient, skip_reason = validate_recipient(
+                    claimed.channel,
+                    claimed.email,
+                    claimed.phone_number,
                 )
-
-            check_now = self.clock.now()
-            if claimed.notification_type == "reminder":
-                if not claimed.is_enrolled:
+                if skip_reason is not None or recipient is None:
                     fenced, final_status = record_outcome(
                         conn,
                         claimed,
                         self.settings.worker_id,
-                        check_now,
+                        self.clock.now(),
                         "skipped",
-                        skip_reason="not_enrolled",
-                        error="Reminder skipped at send time because lead is not enrolled.",
+                        skip_reason=skip_reason,
+                        error=f"Invalid or missing recipient for channel {claimed.channel}: {skip_reason}",
                         max_retries=self.settings.max_retries,
                         backoff_base_seconds=self.settings.backoff_base_seconds,
                     )
@@ -170,92 +250,41 @@ class NotificationWorker:
                     else:
                         skipped_count += 1
                     logger.info(
-                        "notification_id=%s type=reminder channel=%s -> %s (not_enrolled)",
+                        "notification_id=%s lead_id=%s type=%s channel=%s -> %s (%s)",
                         claimed.notification_id,
+                        claimed.lead_id,
+                        claimed.notification_type,
                         claimed.channel,
                         final_status,
+                        skip_reason,
                     )
                     continue
 
-                if check_now >= claimed.course_start_at:
-                    fenced, final_status = record_outcome(
-                        conn,
-                        claimed,
-                        self.settings.worker_id,
-                        check_now,
-                        "skipped",
-                        skip_reason="course_already_started",
-                        error="Reminder skipped at send time because course has already started.",
-                        max_retries=self.settings.max_retries,
-                        backoff_base_seconds=self.settings.backoff_base_seconds,
-                    )
-                    if fenced:
-                        fenced_count += 1
-                    else:
-                        skipped_count += 1
-                    logger.info(
-                        "notification_id=%s type=reminder channel=%s -> %s (course_already_started)",
-                        claimed.notification_id,
-                        claimed.channel,
-                        final_status,
-                    )
-                    continue
-
-                window_start = claimed.course_start_at - timedelta(hours=self.settings.reminder_window_hours)
-                if check_now < window_start:
-                    released = release_postponed_reminder(
-                        conn,
-                        claimed,
-                        self.settings.worker_id,
-                        check_now,
-                    )
-                    if released:
-                        released_postponed += 1
-                    else:
-                        fenced_count += 1
-                    logger.info(
-                        "notification_id=%s type=reminder channel=%s postponed outside window -> released=%s",
-                        claimed.notification_id,
-                        claimed.channel,
-                        released,
-                    )
-                    continue
-
-            recipient, skip_reason = validate_recipient(
-                claimed.channel,
-                claimed.email,
-                claimed.phone_number,
-            )
-            if skip_reason is not None or recipient is None:
-                fenced, final_status = record_outcome(
+                message = render_message(claimed)
+                sender = self.senders[claimed.channel]
+            except _DB_CONNECTION_ERRORS:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"Unexpected error before send: {type(exc).__name__}: {exc}"
+                logger.exception("notification_id=%s %s", claimed.notification_id, err_msg)
+                fenced, _ = record_outcome(
                     conn,
                     claimed,
                     self.settings.worker_id,
                     self.clock.now(),
-                    "skipped",
-                    skip_reason=skip_reason,
-                    error=f"Invalid or missing recipient for channel {claimed.channel}: {skip_reason}",
+                    "failed_permanent",
+                    error=err_msg,
                     max_retries=self.settings.max_retries,
                     backoff_base_seconds=self.settings.backoff_base_seconds,
                 )
                 if fenced:
                     fenced_count += 1
                 else:
-                    skipped_count += 1
-                logger.info(
-                    "notification_id=%s lead_id=%s type=%s channel=%s -> %s (%s)",
-                    claimed.notification_id,
-                    claimed.lead_id,
-                    claimed.notification_type,
-                    claimed.channel,
-                    final_status,
-                    skip_reason,
-                )
+                    failed_perm_count += 1
                 continue
 
-            message = render_message(claimed)
-            sender = self.senders[claimed.channel]
-
+            # Send call: any unexpected error here happens after handoff started, so
+            # delivery is uncertain -> mark needs_review (never blindly retry) and continue.
             try:
                 result = sender.send(
                     recipient=recipient,
@@ -336,6 +365,27 @@ class NotificationWorker:
                     exc,
                 )
                 continue
+            except Exception as exc:  # noqa: BLE001
+                err_msg = (
+                    f"Unexpected error during send (delivery uncertain): "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                logger.exception("notification_id=%s %s", claimed.notification_id, err_msg)
+                fenced, final_status = record_outcome(
+                    conn,
+                    claimed,
+                    self.settings.worker_id,
+                    self.clock.now(),
+                    "needs_review",
+                    error=err_msg,
+                    max_retries=self.settings.max_retries,
+                    backoff_base_seconds=self.settings.backoff_base_seconds,
+                )
+                if fenced:
+                    fenced_count += 1
+                else:
+                    needs_review_count += 1
+                continue
 
             if self.crash_after_send:
                 # Fault-injection hook used to verify crash recovery between send and DB save.
@@ -390,31 +440,79 @@ class NotificationWorker:
 
     def run_forever(self, stop_event: threading.Event | None = None) -> None:
         stop = stop_event or threading.Event()
-        conn = connect(self.settings.database_url)
+        conn = None
+        logger.info(
+            "Worker '%s' started (poll=%ss, reconnect_delay=%ss, lease=%ss, sender_timeout=%ss, types=%s, channels=%s)",
+            self.settings.worker_id,
+            self.settings.poll_interval_seconds,
+            self.settings.db_reconnect_delay_seconds,
+            self.settings.lease_seconds,
+            self.settings.sender_timeout_seconds,
+            ",".join(self.notification_types),
+            ",".join(self.channels),
+        )
         try:
-            logger.info(
-                "Worker '%s' started (poll=%ss, lease=%ss, sender_timeout=%ss, types=%s, channels=%s)",
-                self.settings.worker_id,
-                self.settings.poll_interval_seconds,
-                self.settings.lease_seconds,
-                self.settings.sender_timeout_seconds,
-                ",".join(self.notification_types),
-                ",".join(self.channels),
-            )
             while not stop.is_set():
-                stats = self.run_tick(conn)
-                if (
-                    stats.claimed
-                    or stats.recovered_to_review
-                    or stats.reopened_reminders
-                    or stats.enqueued_reminders
-                    or stats.skipped_before_claim
-                ):
-                    logger.info("[%s] Tick stats: %s", self.settings.worker_id, stats)
-                stop.wait(timeout=self.settings.poll_interval_seconds)
+                if conn is None or conn.closed:
+                    try:
+                        conn = connect(
+                            self.settings.database_url,
+                            application_name=self.settings.worker_id,
+                        )
+                        logger.info("Worker '%s' connected to Postgres", self.settings.worker_id)
+                    except _DB_CONNECTION_ERRORS as exc:
+                        logger.warning(
+                            "Worker '%s' failed to connect to Postgres (%s); retrying in %ss",
+                            self.settings.worker_id,
+                            exc,
+                            self.settings.db_reconnect_delay_seconds,
+                        )
+                        stop.wait(timeout=self.settings.db_reconnect_delay_seconds)
+                        continue
+
+                try:
+                    stats = self.run_tick(conn)
+                    if (
+                        stats.claimed
+                        or stats.recovered_to_review
+                        or stats.reopened_reminders
+                        or stats.enqueued_reminders
+                        or stats.skipped_before_claim
+                    ):
+                        logger.info("[%s] Tick stats: %s", self.settings.worker_id, stats)
+                    stop.wait(timeout=self.settings.poll_interval_seconds)
+                except _DB_CONNECTION_ERRORS as exc:
+                    logger.warning(
+                        "Worker '%s' lost Postgres connection (%s); reconnecting in %ss",
+                        self.settings.worker_id,
+                        exc,
+                        self.settings.db_reconnect_delay_seconds,
+                    )
+                    self._safe_close(conn)
+                    conn = None
+                    stop.wait(timeout=self.settings.db_reconnect_delay_seconds)
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "Worker '%s' hit unexpected tick error; staying alive and retrying in %ss",
+                        self.settings.worker_id,
+                        self.settings.db_reconnect_delay_seconds,
+                    )
+                    self._safe_close(conn)
+                    conn = None
+                    stop.wait(timeout=self.settings.db_reconnect_delay_seconds)
         finally:
-            conn.close()
+            self._safe_close(conn)
             logger.info("Worker '%s' stopped", self.settings.worker_id)
+
+    @staticmethod
+    def _safe_close(conn) -> None:
+        if conn is None:
+            return
+        try:
+            if not conn.closed:
+                conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def run_channel_workers(
@@ -430,7 +528,9 @@ def run_channel_workers(
     stop = stop_event or threading.Event()
     threads: list[threading.Thread] = []
     for channel in channels:
-        ch_settings = Settings(**(settings.model_dump() | {"worker_id": f"{settings.worker_id}-{channel}"}))
+        ch_settings = Settings(
+            **(settings.model_dump() | {"worker_id": f"{settings.worker_id}-{channel}"})
+        )
         worker = NotificationWorker(
             settings=ch_settings,
             senders={channel: senders[channel]},
@@ -507,7 +607,7 @@ def main() -> None:
             channels=selected_channels,
             crash_after_send=args.crash_after_send,
         )
-        conn = connect(settings.database_url)
+        conn = connect(settings.database_url, application_name=settings.worker_id)
         try:
             stats = worker.run_tick(conn)
             logger.info("Single tick complete: %s", stats)
