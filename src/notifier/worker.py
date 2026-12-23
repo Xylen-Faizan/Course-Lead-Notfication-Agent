@@ -1,17 +1,28 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
 import os
 import signal
 import threading
+from datetime import timedelta
 from typing import Mapping, Sequence
 
 from notifier.clock import Clock, SystemClock
 from notifier.config import Settings, load_settings
-from notifier.db import claim_one_notification, connect, record_outcome, recover_expired_leases
-from notifier.models import Channel, NotificationType, TickStats
+from notifier.db import (
+    claim_one_notification,
+    connect,
+    record_outcome,
+    recover_expired_leases,
+    refresh_claimed_notification,
+    release_postponed_reminder,
+    sync_reminders,
+)
+from notifier.models import Channel, NotificationType, SyncStats, TickStats
 from notifier.senders.base import (
+    AmbiguousSendError,
     NotificationSender,
     PermanentSendError,
     TemporarySendError,
@@ -53,7 +64,7 @@ class NotificationWorker:
         senders: Mapping[Channel, NotificationSender],
         *,
         clock: Clock | None = None,
-        notification_types: Sequence[NotificationType] = ("welcome",),
+        notification_types: Sequence[NotificationType] = ("welcome", "reminder"),
         crash_after_send: bool = False,
     ) -> None:
         self.settings = settings
@@ -63,16 +74,34 @@ class NotificationWorker:
         self.crash_after_send = crash_after_send
 
     def run_tick(self, conn) -> TickStats:
-        """Recover expired leases, then claim and process due notifications one row at a time."""
+        """Recover expired leases, sync reminders, then claim and send one row at a time."""
         recovered = recover_expired_leases(conn, self.settings.worker_id, self.clock.now())
         if recovered:
             logger.warning("Recovered %d expired 'sending' row(s) to 'needs_review'", recovered)
 
+        sync_stats = SyncStats()
+        if "reminder" in self.notification_types:
+            sync_stats = sync_reminders(
+                conn,
+                worker_id=self.settings.worker_id,
+                now=self.clock.now(),
+                reminder_window_hours=self.settings.reminder_window_hours,
+            )
+            if (
+                sync_stats.reopened
+                or sync_stats.enqueued
+                or sync_stats.skipped_started
+                or sync_stats.skipped_unenrolled
+            ):
+                logger.info("Reminder sync: %s", sync_stats)
+
         claimed_count = 0
         sent_count = 0
         skipped_count = 0
+        released_postponed = 0
         retried_count = 0
         failed_perm_count = 0
+        needs_review_count = 0
         fenced_count = 0
 
         while True:
@@ -89,6 +118,95 @@ class NotificationWorker:
                 break
 
             claimed_count += 1
+
+            # Second guard: re-read current lead & course fields in a short committed tx
+            # right before sending so eligibility and rendered content reflect latest edits.
+            fresh = refresh_claimed_notification(conn, claimed.lead_id)
+            if fresh is not None:
+                claimed = dataclasses.replace(
+                    claimed,
+                    first_name=fresh.first_name,
+                    last_name=fresh.last_name,
+                    email=fresh.email,
+                    phone_number=fresh.phone_number,
+                    is_enrolled=fresh.is_enrolled,
+                    course_id=fresh.course_id,
+                    course_name=fresh.course_name,
+                    course_description=fresh.course_description,
+                    course_start_at=fresh.course_start_at,
+                    course_timezone=fresh.course_timezone,
+                )
+
+            check_now = self.clock.now()
+            if claimed.notification_type == "reminder":
+                if not claimed.is_enrolled:
+                    fenced, final_status = record_outcome(
+                        conn,
+                        claimed,
+                        self.settings.worker_id,
+                        check_now,
+                        "skipped",
+                        skip_reason="not_enrolled",
+                        error="Reminder skipped at send time because lead is not enrolled.",
+                        max_retries=self.settings.max_retries,
+                        backoff_base_seconds=self.settings.backoff_base_seconds,
+                    )
+                    if fenced:
+                        fenced_count += 1
+                    else:
+                        skipped_count += 1
+                    logger.info(
+                        "notification_id=%s type=reminder channel=%s -> %s (not_enrolled)",
+                        claimed.notification_id,
+                        claimed.channel,
+                        final_status,
+                    )
+                    continue
+
+                if check_now >= claimed.course_start_at:
+                    fenced, final_status = record_outcome(
+                        conn,
+                        claimed,
+                        self.settings.worker_id,
+                        check_now,
+                        "skipped",
+                        skip_reason="course_already_started",
+                        error="Reminder skipped at send time because course has already started.",
+                        max_retries=self.settings.max_retries,
+                        backoff_base_seconds=self.settings.backoff_base_seconds,
+                    )
+                    if fenced:
+                        fenced_count += 1
+                    else:
+                        skipped_count += 1
+                    logger.info(
+                        "notification_id=%s type=reminder channel=%s -> %s (course_already_started)",
+                        claimed.notification_id,
+                        claimed.channel,
+                        final_status,
+                    )
+                    continue
+
+                window_start = claimed.course_start_at - timedelta(hours=self.settings.reminder_window_hours)
+                if check_now < window_start:
+                    released = release_postponed_reminder(
+                        conn,
+                        claimed,
+                        self.settings.worker_id,
+                        check_now,
+                    )
+                    if released:
+                        released_postponed += 1
+                    else:
+                        fenced_count += 1
+                    logger.info(
+                        "notification_id=%s type=reminder channel=%s postponed outside window -> released=%s",
+                        claimed.notification_id,
+                        claimed.channel,
+                        released,
+                    )
+                    continue
+
             recipient, skip_reason = validate_recipient(
                 claimed.channel,
                 claimed.email,
@@ -130,6 +248,30 @@ class NotificationWorker:
                     message=message,
                     idempotency_key=claimed.notification_id,
                 )
+            except AmbiguousSendError as exc:
+                fenced, final_status = record_outcome(
+                    conn,
+                    claimed,
+                    self.settings.worker_id,
+                    self.clock.now(),
+                    "needs_review",
+                    error=str(exc),
+                    max_retries=self.settings.max_retries,
+                    backoff_base_seconds=self.settings.backoff_base_seconds,
+                )
+                if fenced:
+                    fenced_count += 1
+                else:
+                    needs_review_count += 1
+                logger.error(
+                    "notification_id=%s type=%s channel=%s ambiguous send error -> %s: %s",
+                    claimed.notification_id,
+                    claimed.notification_type,
+                    claimed.channel,
+                    final_status,
+                    exc,
+                )
+                continue
             except TemporarySendError as exc:
                 fenced, final_status = record_outcome(
                     conn,
@@ -219,11 +361,16 @@ class NotificationWorker:
 
         return TickStats(
             recovered_to_review=recovered,
+            reopened_reminders=sync_stats.reopened,
+            enqueued_reminders=sync_stats.enqueued,
+            skipped_before_claim=sync_stats.skipped_started + sync_stats.skipped_unenrolled,
             claimed=claimed_count,
             sent=sent_count,
             skipped=skipped_count,
+            released_postponed=released_postponed,
             retried_temporary=retried_count,
             failed_permanent=failed_perm_count,
+            marked_needs_review=needs_review_count,
             fenced_stale_worker=fenced_count,
         )
 
@@ -241,7 +388,13 @@ class NotificationWorker:
             )
             while not stop.is_set():
                 stats = self.run_tick(conn)
-                if stats.claimed or stats.recovered_to_review:
+                if (
+                    stats.claimed
+                    or stats.recovered_to_review
+                    or stats.reopened_reminders
+                    or stats.enqueued_reminders
+                    or stats.skipped_before_claim
+                ):
                     logger.info("Tick stats: %s", stats)
                 stop.wait(timeout=self.settings.poll_interval_seconds)
         finally:
@@ -258,7 +411,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--sender-timeout", type=float, default=None)
     parser.add_argument(
         "--whatsapp-mode",
-        choices=("ok", "fail_temporary", "fail_permanent"),
+        choices=("ok", "fail_temporary", "fail_permanent", "timeout_after_send"),
         default=None,
     )
     parser.add_argument(
@@ -294,7 +447,7 @@ def main() -> None:
     worker = NotificationWorker(
         settings=settings,
         senders=senders,
-        notification_types=("welcome",),
+        notification_types=("welcome", "reminder"),
         crash_after_send=args.crash_after_send,
     )
 

@@ -10,11 +10,18 @@ class SendError(Exception):
 
 
 class TemporarySendError(SendError):
-    """Transient failure that may succeed on retry with exponential backoff."""
+    """Provably failed before provider accepted the message; safe to retry with backoff."""
 
 
 class PermanentSendError(SendError):
-    """Non-retryable failure (e.g., rejected recipient or bad credentials)."""
+    """Non-retryable rejection (e.g., 5xx error, bad credentials, invalid recipient)."""
+
+
+class AmbiguousSendError(SendError):
+    """Timeout or disconnect after handoff started; message may have been delivered.
+
+    Must transition to 'needs_review' immediately with NO automatic retry.
+    """
 
 
 class NotificationSender(ABC):
@@ -33,6 +40,7 @@ class NotificationSender(ABC):
         """Deliver a single message.
 
         Raises:
-            TemporarySendError: transient issue eligible for backoff retry.
-            PermanentSendError: non-retryable failure; do not retry.
+            TemporarySendError: failed before handoff or explicit 4xx; retryable.
+            PermanentSendError: non-retryable rejection; do not retry.
+            AmbiguousSendError: timeout/disconnect after handoff began; mark needs_review.
         """

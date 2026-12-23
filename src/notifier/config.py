@@ -6,7 +6,7 @@ from typing import Literal
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field, model_validator
 
-WhatsAppMockMode = Literal["ok", "fail_temporary", "fail_permanent"]
+WhatsAppMockMode = Literal["ok", "fail_temporary", "fail_permanent", "timeout_after_send"]
 
 
 class Settings(BaseModel):
