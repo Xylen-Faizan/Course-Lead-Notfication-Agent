@@ -5,12 +5,15 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from psycopg2 import errors
 
 from notifier.config import Settings
 from notifier.models import RenderedMessage, SendResult
 from notifier.senders.base import NotificationSender
+from notifier.templates import render_message as real_render_message
 from notifier.worker import NotificationWorker, run_channel_workers
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -145,6 +148,45 @@ def test_worker_reconnects_after_pg_terminate_backend(
         threads[0].join(timeout=5.0)
 
 
+def test_invalid_iana_timezone_rejected_on_insert_and_update(clean_db):
+    future_start = datetime.now(timezone.utc) + timedelta(days=2)
+    with clean_db:
+        with clean_db.cursor() as cur:
+            cur.execute("INSERT INTO public.campaigns (name) VALUES ('TZ Campaign') RETURNING id")
+            camp_id = cur.fetchone()[0]
+
+    with pytest.raises(errors.CheckViolation, match="Invalid IANA time zone"):
+        with clean_db:
+            with clean_db.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO public.courses (campaign_id, name, description, start_at, timezone)
+                    VALUES (%s, 'Bad Course', 'Details', %s, 'Invalid/Mars')
+                    """,
+                    (camp_id, future_start),
+                )
+
+    with clean_db:
+        with clean_db.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO public.courses (campaign_id, name, description, start_at, timezone)
+                VALUES (%s, 'Good Course', 'Details', %s, 'Asia/Kolkata')
+                RETURNING id
+                """,
+                (camp_id, future_start),
+            )
+            course_id = cur.fetchone()[0]
+
+    with pytest.raises(errors.CheckViolation, match="Invalid IANA time zone"):
+        with clean_db:
+            with clean_db.cursor() as cur:
+                cur.execute(
+                    "UPDATE public.courses SET timezone = 'Not/A_Zone' WHERE id = %s",
+                    (course_id,),
+                )
+
+
 def test_unexpected_errors_do_not_stop_loop_and_post_handoff_marks_needs_review(
     clean_db,
     test_database_url: str,
@@ -155,16 +197,6 @@ def test_unexpected_errors_do_not_stop_loop_and_post_handoff_marks_needs_review(
         with clean_db.cursor() as cur:
             cur.execute("INSERT INTO public.campaigns (name) VALUES ('Resilience Campaign') RETURNING id")
             camp_id = cur.fetchone()[0]
-            # Bad timezone causes ZoneInfoNotFoundError BEFORE send -> failed_permanent.
-            cur.execute(
-                """
-                INSERT INTO public.courses (campaign_id, name, description, start_at, timezone)
-                VALUES (%s, 'Bad TZ Course', 'Details', %s, 'Invalid/Mars')
-                RETURNING id
-                """,
-                (camp_id, future_start),
-            )
-            bad_tz_course = cur.fetchone()[0]
             cur.execute(
                 """
                 INSERT INTO public.courses (campaign_id, name, description, start_at, timezone)
@@ -177,8 +209,8 @@ def test_unexpected_errors_do_not_stop_loop_and_post_handoff_marks_needs_review(
 
             cur.execute(
                 "INSERT INTO public.leads (course_id, first_name, last_name, email, phone_number, is_enrolled) "
-                "VALUES (%s, 'BadTZ', 'One', 'badtz@example.com', '+15550107001', false)",
-                (bad_tz_course,),
+                "VALUES (%s, 'BadRender', 'One', 'badrender@example.com', '+15550107001', false)",
+                (good_course,),
             )
             cur.execute(
                 "INSERT INTO public.leads (course_id, first_name, last_name, email, phone_number, is_enrolled) "
@@ -191,6 +223,11 @@ def test_unexpected_errors_do_not_stop_loop_and_post_handoff_marks_needs_review(
                 (good_course,),
             )
 
+    def _flaky_render(claimed):
+        if claimed.email == "badrender@example.com":
+            raise ValueError("unexpected template rendering bug")
+        return real_render_message(claimed)
+
     email_sender = _StubEmailSender(boom_on={"boom@example.com"})
     settings = Settings(
         **(base_settings.model_dump() | {"database_url": test_database_url, "worker_id": "res-w"})
@@ -202,7 +239,8 @@ def test_unexpected_errors_do_not_stop_loop_and_post_handoff_marks_needs_review(
         notification_types=("welcome",),
     )
 
-    stats = worker.run_tick(clean_db)
+    with patch("notifier.worker.render_message", side_effect=_flaky_render):
+        stats = worker.run_tick(clean_db)
     assert stats.claimed == 3
     assert stats.failed_permanent == 1
     assert stats.marked_needs_review == 1
@@ -221,8 +259,8 @@ def test_unexpected_errors_do_not_stop_loop_and_post_handoff_marks_needs_review(
         )
         rows = {r[0]: (r[1], r[2]) for r in cur.fetchall()}
 
-    assert rows["badtz@example.com"][0] == "failed_permanent"
-    assert "ZoneInfoNotFoundError" in rows["badtz@example.com"][1]
+    assert rows["badrender@example.com"][0] == "failed_permanent"
+    assert "ValueError" in rows["badrender@example.com"][1]
     assert rows["boom@example.com"][0] == "needs_review"
     assert "RuntimeError" in rows["boom@example.com"][1]
     assert rows["healthy@example.com"] == ("sent", None)

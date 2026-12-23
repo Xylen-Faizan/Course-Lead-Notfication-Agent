@@ -37,6 +37,12 @@ This document records where AI coding tools were used in this project and distin
 - `DEMO.md`.
 - `tests/test_reminder_timing.py`, `tests/test_duplicates_and_concurrency.py`, `tests/test_worker_resilience.py`, and `tests/test_real_worker_e2e.py`.
 
+### Phase 6: Timezone Constraint, `failed_permanent` Review CLI, Documentation, and Diagram
+- `supabase/migrations/003_validate_course_timezone.sql` (rejects invalid time zones on course insert/update via `pg_timezone_names`).
+- Extended `src/notifier/review_cli.py` to list and requeue both `needs_review` and `failed_permanent` rows with explicit confirmation flags (`--confirmed-not-delivered` / `--confirmed-retry`) and preserved attempt history.
+- Updated `tests/test_retry_and_review.py` and `tests/test_worker_resilience.py` for the new DB timezone constraint and `failed_permanent` CLI flow.
+- `README.md` (setup for PowerShell and bash, schema/triggers, design choices, Scenarios 6 & 7, WhatsApp swap-in guide, known gaps) and `docs/architecture.svg` (one-page architecture diagram).
+
 ## Directed / Specified by User in Prompts
 - Schema names, `phone_number` as `text`, `skip_reason` and `retry_after` columns, reminder-only skip rules, eligibility re-opening, dynamic claim predicate, strict `UNIQUE (lead_id, type, channel)`.
 - Docker check, Git init with `.env` ignored before first commit, per-phase commits, committing `supabase/.gitignore`, and noting disabled Supabase services in README.
@@ -44,6 +50,7 @@ This document records where AI coding tools were used in this project and distin
 - Pre-handoff/4xx retry vs. post-handoff timeout/disconnect `needs_review` for both email and WhatsApp, injected clock for every query time comparison, `supabase db reset` before Phase 3 live checks, crash/restart proof in pytest.
 - Separate worker loop per channel, 6 retries with 30s doubling base delay, `needs_review` list/requeue CLI preserving attempt history, `scripts/demo.py` reset + narration pauses, running full test suite.
 - DB reconnect on `pg_terminate_backend`, unexpected row error isolation (`needs_review` if post-handoff), local-only guard on `scripts/demo.py`, plain `pytest` without `PYTHONPATH`, pinned dependencies, real worker process E2E SLA + kill/restart test, `DEMO.md`, and keeping this log strictly accurate about human review.
+- DB validation rejecting invalid time zones on course insert/update, extending `review_cli` to list/requeue `failed_permanent` with explicit confirmation, concise README with PowerShell and bash commands, fresh-clone venv verification, full Git-history secret/PII scan, and leaving the human review section below for the author to fill in.
 
 ## Reviewed / Edited by Human
-- None recorded yet. *(Update this section before submission with any files you personally reviewed, tested, or edited.)*
+*(To be completed by the author before submission.)*

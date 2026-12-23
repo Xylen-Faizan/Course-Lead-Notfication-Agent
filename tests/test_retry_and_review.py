@@ -5,10 +5,16 @@ from datetime import datetime, timedelta, timezone
 from notifier.clock import FrozenClock
 from notifier.config import Settings
 from notifier.models import RenderedMessage, SendResult
-from notifier.review_cli import list_needs_review, requeue_needs_review
+from notifier.review_cli import (
+    list_needs_review,
+    list_reviewable,
+    requeue_needs_review,
+    requeue_notification,
+)
 from notifier.senders.base import (
     AmbiguousSendError,
     NotificationSender,
+    PermanentSendError,
     TemporarySendError,
 )
 from notifier.worker import NotificationWorker
@@ -239,7 +245,8 @@ def test_review_cli_list_and_requeue_preserves_attempt_history(
     assert len(review_rows) == 1
     wa_notif_id = str(review_rows[0][0])
     assert review_rows[0][5] == "whatsapp"
-    assert review_rows[0][8] == 1  # 1 attempt so far
+    assert review_rows[0][6] == "needs_review"
+    assert review_rows[0][9] == 1  # 1 attempt so far
 
     # Non-needs_review email row must be rejected by requeue.
     with clean_db.cursor() as cur:
@@ -250,6 +257,10 @@ def test_review_cli_list_and_requeue_preserves_attempt_history(
         email_notif_id = str(cur.fetchone()[0])
     ok_bad, msg_bad = requeue_needs_review(clean_db, email_notif_id, now=now)
     assert not ok_bad and "not 'needs_review'" in msg_bad
+
+    # Explicit confirmation required for needs_review.
+    ok_unconfirmed, msg_unconfirmed = requeue_notification(clean_db, wa_notif_id, now=now)
+    assert not ok_unconfirmed and "--confirmed-not-delivered" in msg_unconfirmed
 
     # Requeue WhatsApp after human verification; attempt history must stay intact.
     ok, _ = requeue_needs_review(clean_db, wa_notif_id, now=now)
@@ -268,3 +279,63 @@ def test_review_cli_list_and_requeue_preserves_attempt_history(
         )
         attempts = cur.fetchall()
     assert attempts == [(1, "needs_review"), (2, "sent")]
+
+
+def test_review_cli_list_and_requeue_failed_permanent_keeps_history(
+    clean_db,
+    test_database_url: str,
+    base_settings: Settings,
+):
+    now = datetime(2026, 9, 2, 10, 0, tzinfo=timezone.utc)
+    clock = FrozenClock(now)
+    _seed_lead(clean_db, now + timedelta(days=2), is_enrolled=False)
+
+    class _PermThenOkSender(NotificationSender):
+        timeout_seconds = 1.0
+
+        def __init__(self) -> None:
+            self.channel = "whatsapp"
+            self.fail_perm = True
+
+        def send(self, recipient: str, message: RenderedMessage, idempotency_key: str) -> SendResult:
+            if self.fail_perm:
+                raise PermanentSendError("550 provider blocked")
+            return SendResult(provider_message_id="wa-recovered-1")
+
+    wa_sender = _PermThenOkSender()
+    email_sender = _ModeSwitchSender("email", mode="ambiguous")
+    settings = Settings(**(base_settings.model_dump() | {"database_url": test_database_url}))
+    worker = NotificationWorker(
+        settings=settings,
+        senders={"email": email_sender, "whatsapp": wa_sender},
+        clock=clock,
+        notification_types=("welcome",),
+    )
+    worker.run_tick(clean_db)
+
+    all_rows = list_reviewable(clean_db, status_filter="all")
+    assert {r[6] for r in all_rows} == {"needs_review", "failed_permanent"}
+    fp_rows = list_reviewable(clean_db, status_filter="failed_permanent")
+    assert len(fp_rows) == 1
+    wa_notif_id = str(fp_rows[0][0])
+
+    # Explicit confirmation flag required for failed_permanent (and wrong flag is rejected).
+    ok_none, msg_none = requeue_notification(clean_db, wa_notif_id, now=now)
+    assert not ok_none and "--confirmed-retry" in msg_none
+    ok_wrong, _ = requeue_notification(clean_db, wa_notif_id, confirmed_not_delivered=True, now=now)
+    assert not ok_wrong
+
+    ok, msg = requeue_notification(clean_db, wa_notif_id, confirmed_retry=True, now=now)
+    assert ok and "failed_permanent" in msg
+
+    wa_sender.fail_perm = False
+    stats = worker.run_tick(clean_db)
+    assert stats.sent == 1
+
+    with clean_db.cursor() as cur:
+        cur.execute(
+            "SELECT attempt_number, status FROM public.notification_attempts "
+            "WHERE notification_id = %s ORDER BY attempt_number",
+            (wa_notif_id,),
+        )
+        assert cur.fetchall() == [(1, "failed_permanent"), (2, "sent")]
