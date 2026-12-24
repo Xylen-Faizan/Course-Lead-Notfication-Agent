@@ -53,4 +53,3 @@ This document records where AI coding tools were used in this project and distin
 - DB validation rejecting invalid time zones on course insert/update, extending `review_cli` to list/requeue `failed_permanent` with explicit confirmation, concise README with PowerShell and bash commands, fresh-clone venv verification, full Git-history secret/PII scan, and leaving the human review section below for the author to fill in.
 
 ## Reviewed / Edited by Human
-*(To be completed by the author before submission.)*
